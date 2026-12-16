@@ -21,6 +21,7 @@ import static org.junit.Assert.fail;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.net.URL;
 import java.util.ArrayList;
@@ -58,8 +59,10 @@ import org.apache.activemq.ActiveMQSession;
 import org.apache.activemq.BlobMessage;
 import org.apache.activemq.EmbeddedBrokerTestSupport;
 import org.apache.activemq.RedeliveryPolicy;
+import org.apache.activemq.broker.BrokerRegistry;
 import org.apache.activemq.broker.BrokerService;
 import org.apache.activemq.broker.region.BaseDestination;
+import org.apache.activemq.broker.region.RegionBroker;
 import org.apache.activemq.broker.region.policy.PolicyEntry;
 import org.apache.activemq.broker.region.policy.PolicyMap;
 import org.apache.activemq.broker.region.policy.SharedDeadLetterStrategy;
@@ -2033,6 +2036,52 @@ public class MBeanTest extends EmbeddedBrokerTestSupport {
             assertEquals("URI can't contain more than 5 nested composite URIs", e.getMessage());
         }
 
+    }
+
+    // Test to verify sending a message through the Destination MBean uses the
+    // broker's VM connector URI, so a broker name carrying VM transport options
+    // can't create a new broker or load a broker configuration
+    public void testSendTextMessageUsesVmConnectorURI() throws Exception {
+        final String injectedConfigProperty = "org.apache.activemq.broker.jmx.injectedBrokerConfigLoaded";
+        String queueName = getDestinationString() + ".SendVmConnectorURI";
+
+        ObjectName brokerName = assertRegisteredObjectName(domain + ":type=Broker,brokerName=localhost");
+        BrokerViewMBean brokerView = MBeanServerInvocationHandler.newProxyInstance(mbeanServer, brokerName, BrokerViewMBean.class, true);
+        brokerView.addQueue(queueName);
+
+        ObjectName queueViewMBeanName = assertRegisteredObjectName(domain + ":type=Broker,brokerName=localhost,destinationType=Queue,destinationName=" + queueName);
+        QueueViewMBean proxy = MBeanServerInvocationHandler.newProxyInstance(mbeanServer, queueViewMBeanName, QueueViewMBean.class, true);
+        proxy.purge();
+
+        assertEquals(new URI("vm://localhost"), broker.getVmConnectorURI());
+
+        String[] injectedBrokerNames = new String[] {
+            "rogue?broker.persistent=false&broker.useJmx=false",
+            "rogue?brokerConfig=xbean:org/apache/activemq/broker/jmx/injected-broker-config.xml"
+        };
+
+        // Simulate a broker name that bypassed validation on the region broker
+        RegionBroker regionBroker = (RegionBroker) broker.getRegionBroker();
+        Field brokerNameField = RegionBroker.class.getDeclaredField("brokerName");
+        brokerNameField.setAccessible(true);
+        Object originalBrokerName = brokerNameField.get(regionBroker);
+        System.clearProperty(injectedConfigProperty);
+        try {
+            long expectedQueueSize = 0;
+            for (String injectedBrokerName : injectedBrokerNames) {
+                brokerNameField.set(regionBroker, injectedBrokerName);
+
+                proxy.sendTextMessage("message:" + expectedQueueSize);
+                expectedQueueSize++;
+
+                assertEquals("Message should be sent to the managed broker", expectedQueueSize, proxy.getQueueSize());
+                assertNull("No broker should be created from the broker name", BrokerRegistry.getInstance().lookup("rogue"));
+                assertNull("Broker configuration should not be loaded from the broker name", System.getProperty(injectedConfigProperty));
+            }
+        } finally {
+            brokerNameField.set(regionBroker, originalBrokerName);
+            System.clearProperty(injectedConfigProperty);
+        }
     }
 
 }
